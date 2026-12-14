@@ -42,6 +42,37 @@ pub enum GuardError {
         verdict: Box<ExplainVerdict>,
     },
 
+    /// Statement violated declarative table/schema allowlist or denylist policy.
+    #[error("query blocked by AI firewall policy ({rule}): {detail}")]
+    PolicyViolation {
+        /// Stable policy rule identifier (e.g., `TABLE_DENIED`, `TABLE_NOT_ALLOWED`).
+        rule: String,
+        /// Actionable explanation of the blocked table/schema.
+        detail: String,
+    },
+
+    /// Statement violated mandatory tenant isolation (`WHERE <tenant_col> = '<tenant_val>'`).
+    #[error("query blocked by tenant isolation guard ({column}): {detail}")]
+    TenantScopeViolation {
+        /// Required tenant column name.
+        column: String,
+        /// Explanation of why the query failed tenant scoping.
+        detail: String,
+    },
+
+    /// Agent exceeded its configured per-minute query or row exfiltration quota.
+    #[error("agent '{agent}' exceeded {limit_kind} quota ({limit}/min); retry after ~{retry_after_secs}s")]
+    QuotaExceeded {
+        /// Agent identifier (`AgentContext::agent` or `"default"`).
+        agent: String,
+        /// Quota dimension (`queries_per_minute` or `rows_per_minute`).
+        limit_kind: String,
+        /// Configured maximum per 60-second window.
+        limit: usize,
+        /// Approximate seconds until quota capacity frees up.
+        retry_after_secs: u64,
+    },
+
     /// Transactional dry-run (`dry_run_sql`) was invoked while disabled in [`crate::GuardConfig`].
     #[error("transactional dry-run is disabled; enable GuardConfig::allow_dry_run to permit BEGIN...ROLLBACK validation")]
     DryRunDisabled,

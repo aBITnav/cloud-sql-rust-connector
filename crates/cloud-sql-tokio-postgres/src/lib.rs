@@ -40,6 +40,8 @@
 //! # }
 //! ```
 
+#[cfg(feature = "bb8")]
+pub mod bb8_pool;
 #[cfg(feature = "deadpool")]
 pub mod deadpool;
 
@@ -48,6 +50,8 @@ use thiserror::Error;
 use tokio_postgres::tls::NoTlsStream;
 use tokio_postgres::{Client, Config, Connection, NoTls};
 
+#[cfg(feature = "bb8")]
+pub use crate::bb8_pool::{CloudSqlBb8Manager, CloudSqlBb8Pool};
 #[cfg(feature = "deadpool")]
 pub use crate::deadpool::{CloudSqlDeadpoolManager, CloudSqlPgPool};
 

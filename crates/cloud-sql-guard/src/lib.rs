@@ -22,9 +22,13 @@ pub mod budget;
 pub mod error;
 pub mod executor;
 pub mod explain;
+pub mod firewall;
+pub mod insights;
+pub mod migration_lint;
 #[cfg(feature = "mysql")]
 pub mod mysql_executor;
 pub mod policy;
+pub mod schema_diff;
 pub mod telemetry;
 
 pub use ast::{classify_sql, validate_readonly_sql, SqlClassification};
@@ -35,7 +39,24 @@ pub use executor::{
     TableSummary,
 };
 pub use explain::{evaluate_explain_json, ExplainVerdict, SeqScanFinding};
+pub use firewall::{
+    validate_firewall_sql, AgentQuotaTracker, AuditDecision, AuditEvent, AuditSink, FirewallPolicy,
+    InMemoryAuditSink, InjectionFinding, JsonlFileAuditSink, PromptInjectionScanner, TableRef,
+};
+pub use insights::{
+    analyze_insights, format_insights_human, ActivitySummary, BloatFinding, IndexStatRow,
+    InsightRecommendation, InsightsConfig, InsightsReport, MissingIndexCandidate, SlowQueryDigest,
+    TableStatRow, UnusedIndexFinding,
+};
+pub use migration_lint::{
+    format_lint_report_human, lint_migration_sql, LintFinding, LintSeverity, MigrationLintOptions,
+    MigrationLintReport,
+};
 #[cfg(feature = "mysql")]
 pub use mysql_executor::{evaluate_mysql_explain_json, SafeMySqlExecutor};
 pub use policy::{GuardConfig, SessionPolicy, SqlDialectKind};
+pub use schema_diff::{
+    diff_schemas, format_schema_diff_human, ColumnChange, SchemaDiffReport, SchemaSnapshot,
+    TableDiff,
+};
 pub use telemetry::{append_sqlcommenter, AgentContext};

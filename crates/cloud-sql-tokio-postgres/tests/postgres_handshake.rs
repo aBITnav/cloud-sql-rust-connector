@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{Duration as ChronoDuration, Utc};
 use cloud_sql_connector::{Dialer, IpType, RefreshStrategy, ServerCaMode, StaticTokenProvider};
-use cloud_sql_tokio_postgres::{connect, CloudSqlDeadpoolManager};
+use cloud_sql_tokio_postgres::{connect, CloudSqlBb8Manager, CloudSqlDeadpoolManager};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
     KeyUsagePurpose, SubjectPublicKeyInfo,
@@ -366,6 +366,24 @@ async fn zero_copy_tokio_postgres_and_deadpool_over_mtls() {
     let conn2 = pool.get().await.unwrap();
     assert!(!conn2.is_closed());
     drop(conn2);
+
+    // 3. bb8 managed pool integration (connect + is_valid + query)
+    let bb8_mgr = CloudSqlBb8Manager::new_iam(
+        dialer.clone(),
+        "my-proj:us-central1:prod-pg",
+        "app-sa@my-proj.iam.gserviceaccount.com",
+        "orders",
+    );
+    let bb8_pool = bb8::Pool::builder()
+        .max_size(4)
+        .build(bb8_mgr)
+        .await
+        .unwrap();
+    {
+        let conn = bb8_pool.get().await.unwrap();
+        let msgs = conn.simple_query("SELECT 1").await.unwrap();
+        assert!(!msgs.is_empty());
+    }
 
     dialer.close().await;
 }

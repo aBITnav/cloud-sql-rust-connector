@@ -323,7 +323,7 @@ async fn mcp_protocol_and_streamable_http_end_to_end() {
     assert_eq!(init_res["protocolVersion"], MCP_PROTOCOL_VERSION);
     assert_eq!(init_res["serverInfo"]["name"], "cloud-sql-mcp");
 
-    // 2. tools/list advertises all 7 tools
+    // 2. tools/list advertises all 9 tools (including lint_migration and diagnose_performance)
     let list_resp = server
         .handle_request(JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
@@ -337,7 +337,9 @@ async fn mcp_protocol_and_streamable_http_end_to_end() {
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 9);
+    assert!(tools.iter().any(|t| t["name"] == "lint_migration"));
+    assert!(tools.iter().any(|t| t["name"] == "diagnose_performance"));
 
     // 3. tools/call -> query_readonly succeeds with PII redaction
     let query_resp = server

@@ -1,12 +1,15 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 use cloud_sql_connector::{Dialer, IpType, RefreshStrategy, ReplicaRouter};
 use cloud_sql_guard::{
-    AgentContext, GuardConfig, SafeMySqlExecutor, SafePgExecutor, SessionPolicy,
+    AgentContext, FirewallPolicy, GuardConfig, JsonlFileAuditSink, SafeMySqlExecutor,
+    SafePgExecutor, SessionPolicy,
 };
-use cloud_sql_mcp::{CloudSqlToolbox, McpServer};
+use cloud_sql_mcp::{CloudSqlToolbox, DataApiConfig, McpServer};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -137,6 +140,38 @@ struct Cli {
     /// Optional LLM model identifier recorded in W3C sqlcommenter tags.
     #[arg(long, env = "CLOUDSQL_AGENT_MODEL")]
     agent_model: Option<String>,
+
+    /// Path to a JSON FirewallPolicy file (table allow/deny lists, tenant scope, quotas).
+    #[arg(long, env = "CLOUDSQL_POLICY_FILE")]
+    policy_file: Option<PathBuf>,
+
+    /// Mandatory tenant isolation column (requires --tenant-value).
+    #[arg(long, env = "CLOUDSQL_TENANT_COLUMN")]
+    tenant_column: Option<String>,
+
+    /// Mandatory tenant isolation value matched against --tenant-column.
+    #[arg(long, env = "CLOUDSQL_TENANT_VALUE")]
+    tenant_value: Option<String>,
+
+    /// Maximum queries per minute per agent (60s sliding window).
+    #[arg(long, env = "CLOUDSQL_MAX_QPM")]
+    max_qpm: Option<u32>,
+
+    /// Maximum rows returned per minute per agent (60s sliding window).
+    #[arg(long, env = "CLOUDSQL_MAX_ROWS_PER_MIN")]
+    max_rows_per_min: Option<usize>,
+
+    /// Append structured JSONL audit logs for every allowed/blocked query to this file.
+    #[arg(long, env = "CLOUDSQL_AUDIT_LOG")]
+    audit_log: Option<PathBuf>,
+
+    /// Enable the Stateless Serverless HTTP Data API (POST /v1/query, POST /v1/batch, /v1/endpoints).
+    #[arg(long, env = "CLOUDSQL_ENABLE_DATA_API", default_value_t = false)]
+    enable_data_api: bool,
+
+    /// Optional JSON file defining declarative named parameterized HTTP endpoints (implies --enable-data-api).
+    #[arg(long, env = "CLOUDSQL_ENDPOINTS_FILE")]
+    endpoints_file: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -175,6 +210,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 agent_ctx = agent_ctx.with_model(model);
             }
 
+            let mut firewall = match &cli.policy_file {
+                Some(path) => FirewallPolicy::from_file(path)?,
+                None => FirewallPolicy::default(),
+            };
+            if let (Some(col), Some(val)) = (&cli.tenant_column, &cli.tenant_value) {
+                firewall = firewall.with_tenant_scope(col, val);
+            }
+            if cli.max_qpm.is_some() || cli.max_rows_per_min.is_some() {
+                let qpm = cli.max_qpm.or(firewall.max_queries_per_minute);
+                let rpm = cli.max_rows_per_min.or(firewall.max_rows_per_minute);
+                firewall = firewall.with_quotas(qpm, rpm);
+            }
+
             let guard_cfg = GuardConfig {
                 session_policy: SessionPolicy::read_only_locked()
                     .with_statement_timeout(Duration::from_secs(cli.statement_timeout_secs)),
@@ -184,6 +232,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 redact_pii: !cli.no_pii_redaction,
                 allow_dry_run: cli.allow_dry_run,
                 agent_context: Some(agent_ctx),
+                firewall,
                 ..Default::default()
             };
 
@@ -210,6 +259,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(router) = replica_router {
                         exec = exec.with_replica_router(router);
                     }
+                    if let Some(log_path) = cli.audit_log {
+                        exec = exec.with_audit_sink(Arc::new(JsonlFileAuditSink::new(log_path)));
+                    }
                     CloudSqlToolbox::with_executor(exec)
                 }
                 EngineArg::Mysql => {
@@ -233,6 +285,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut server = McpServer::new(toolbox);
     if let Some(token) = cli.http_auth_token {
         server = server.with_http_auth_token(token);
+    }
+    if let Some(ep_path) = cli.endpoints_file {
+        let data_cfg = DataApiConfig::from_file(ep_path)?;
+        server = server.with_data_api(data_cfg);
+    } else if cli.enable_data_api {
+        server = server.with_data_api(DataApiConfig::enabled());
     }
 
     match cli.transport {

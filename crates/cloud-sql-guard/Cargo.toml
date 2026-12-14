@@ -15,6 +15,7 @@ default = ["mysql"]
 mysql = ["dep:cloud-sql-sqlx", "dep:sqlx"]
 
 [dependencies]
+chrono.workspace = true
 cloud-sql-connector.workspace = true
 cloud-sql-sqlx = { workspace = true, optional = true, default-features = false, features = ["mysql"] }
 cloud-sql-tokio-postgres.workspace = true
@@ -34,4 +35,5 @@ rcgen.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true
 rustls-pki-types.workspace = true
+sqlx = { workspace = true, features = ["sqlite"] }
 tokio-rustls.workspace = true

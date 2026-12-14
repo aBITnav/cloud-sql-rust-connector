@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::firewall::FirewallPolicy;
 use crate::telemetry::AgentContext;
 
 /// Target SQL dialect for AST validation.
@@ -131,6 +132,10 @@ pub struct GuardConfig {
     pub allow_dry_run: bool,
     /// Optional agent identity attached as W3C `sqlcommenter` tags for Cloud SQL Query Insights.
     pub agent_context: Option<AgentContext>,
+    /// Declarative AI Database Firewall policy (table allow/deny lists, mandatory tenant scope,
+    /// indirect prompt-injection defense, and per-agent rate/row quotas).
+    #[serde(default)]
+    pub firewall: FirewallPolicy,
 }
 
 impl Default for GuardConfig {
@@ -148,6 +153,7 @@ impl Default for GuardConfig {
             redact_pii: true,
             allow_dry_run: false,
             agent_context: None,
+            firewall: FirewallPolicy::default(),
         }
     }
 }

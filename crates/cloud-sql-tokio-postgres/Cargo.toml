@@ -11,10 +11,12 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = ["deadpool"]
+default = ["deadpool", "bb8"]
 deadpool = ["dep:deadpool"]
+bb8 = ["dep:bb8"]
 
 [dependencies]
+bb8 = { workspace = true, optional = true }
 cloud-sql-connector.workspace = true
 deadpool = { workspace = true, optional = true, features = ["managed", "rt_tokio_1"] }
 thiserror.workspace = true

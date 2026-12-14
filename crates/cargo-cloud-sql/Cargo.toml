@@ -18,8 +18,10 @@ path = "src/main.rs"
 chrono.workspace = true
 clap.workspace = true
 cloud-sql-connector.workspace = true
+cloud-sql-guard.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sqlx = { workspace = true, features = ["sqlite"] }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

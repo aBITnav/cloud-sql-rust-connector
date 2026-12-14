@@ -7,7 +7,10 @@
 use std::sync::Arc;
 
 use cloud_sql_connector::{DiagOptions, Dialer};
-use cloud_sql_guard::{GuardError, SafeMySqlExecutor, SafePgExecutor};
+use cloud_sql_guard::{
+    lint_migration_sql, GuardError, GuardedQueryResult, InsightsConfig, MigrationLintOptions,
+    SafeMySqlExecutor, SafePgExecutor, SqlDialectKind,
+};
 use serde_json::{json, Value};
 
 use crate::protocol::{McpCallResult, McpToolDefinition};
@@ -68,6 +71,22 @@ impl CloudSqlToolbox {
         Self {
             dialer,
             backend: None,
+        }
+    }
+
+    /// Execute a guarded read-only SQL query directly (used by the Stateless HTTP Data API).
+    pub async fn execute_readonly_sql(
+        &self,
+        sql: &str,
+    ) -> std::result::Result<GuardedQueryResult, GuardError> {
+        let Some(backend) = &self.backend else {
+            return Err(GuardError::SqlParse(
+                "no database instance configured on toolbox".to_string(),
+            ));
+        };
+        match backend.as_ref() {
+            GuardedBackend::Postgres(e) => e.query_readonly(sql).await,
+            GuardedBackend::Mysql(e) => e.query_readonly(sql).await,
         }
     }
 
@@ -160,7 +179,7 @@ impl CloudSqlToolbox {
                 },
                 McpToolDefinition {
                     name: "query_readonly".to_string(),
-                    description: "Execute a single read-only SQL query over mTLS 1.3 inside an engine-locked read-only session with EXPLAIN cost gating, PII redaction, SQLCommenter attribution, and token-budgeted columnar output.".to_string(),
+                    description: "Execute a single read-only SQL query over mTLS 1.3 inside an engine-locked read-only session with EXPLAIN cost gating, AI firewall policy, PII redaction, prompt-injection defense, SQLCommenter attribution, and token-budgeted columnar output.".to_string(),
                     input_schema: json!({
                         "type": "object",
                         "properties": {
@@ -170,6 +189,45 @@ impl CloudSqlToolbox {
                             }
                         },
                         "required": ["sql"]
+                    }),
+                },
+                McpToolDefinition {
+                    name: "lint_migration".to_string(),
+                    description: "Lint DDL/DML migration SQL for zero-downtime production lock hazards (CREATE INDEX without CONCURRENTLY, ALTER COLUMN TYPE rewrite, ADD CONSTRAINT without NOT VALID, missing lock_timeout, destructive drops) enriched with live Cloud SQL table row counts.".to_string(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "sql": {
+                                "type": "string",
+                                "description": "Migration SQL script to lint."
+                            },
+                            "fail_on_warning": {
+                                "type": "boolean",
+                                "description": "Treat warnings as blocking failures (default: false)."
+                            }
+                        },
+                        "required": ["sql"]
+                    }),
+                },
+                McpToolDefinition {
+                    name: "diagnose_performance".to_string(),
+                    description: "PlanetScale-style Query Insights & Index Advisor: safely inspect pg_stat_statements, sequential-scan missing-index candidates, unused indexes, dead-tuple bloat, and lock contention inside a locked read-only session.".to_string(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "top_queries": {
+                                "type": "integer",
+                                "description": "Maximum slow query digests to return (default: 10)."
+                            },
+                            "min_seq_scans": {
+                                "type": "integer",
+                                "description": "Minimum sequential scans before flagging a missing-index candidate (default: 50)."
+                            },
+                            "min_live_rows": {
+                                "type": "integer",
+                                "description": "Minimum live rows before flagging table scans or bloat (default: 1000)."
+                            }
+                        }
                     }),
                 },
             ]);
@@ -204,6 +262,8 @@ impl CloudSqlToolbox {
             "describe_table" => self.handle_describe_table(args).await,
             "explain_query" => self.handle_explain_query(args).await,
             "query_readonly" => self.handle_query_readonly(args).await,
+            "lint_migration" => self.handle_lint_migration(args).await,
+            "diagnose_performance" => self.handle_diagnose_performance(args).await,
             "dry_run_migration" => self.handle_dry_run(args).await,
             other => McpCallResult::json_err(&json!({
                 "error": format!("unknown tool '{other}'"),
@@ -346,6 +406,73 @@ impl CloudSqlToolbox {
         }
     }
 
+    async fn handle_lint_migration(&self, args: &Value) -> McpCallResult {
+        let Some(sql) = args.get("sql").and_then(Value::as_str) else {
+            return McpCallResult::json_err(&json!({ "error": "missing required argument 'sql'" }));
+        };
+        let fail_on_warning = args
+            .get("fail_on_warning")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let res = match self.backend.as_deref() {
+            Some(GuardedBackend::Postgres(e)) => e.lint_migration_live(sql, fail_on_warning).await,
+            Some(GuardedBackend::Mysql(_)) => lint_migration_sql(
+                sql,
+                &MigrationLintOptions {
+                    dialect: SqlDialectKind::Mysql,
+                    fail_on_warning,
+                    ..Default::default()
+                },
+            ),
+            None => lint_migration_sql(
+                sql,
+                &MigrationLintOptions {
+                    fail_on_warning,
+                    ..Default::default()
+                },
+            ),
+        };
+
+        match res {
+            Ok(report) => {
+                if report.passed {
+                    McpCallResult::json_ok(&report)
+                } else {
+                    McpCallResult::json_err(&report)
+                }
+            }
+            Err(err) => guard_err_to_mcp(err),
+        }
+    }
+
+    async fn handle_diagnose_performance(&self, args: &Value) -> McpCallResult {
+        let Some(backend) = &self.backend else {
+            return McpCallResult::json_err(&json!({ "error": "no database instance configured" }));
+        };
+        let mut cfg = InsightsConfig::default();
+        if let Some(n) = args.get("top_queries").and_then(Value::as_u64) {
+            cfg.top_queries = n as usize;
+        }
+        if let Some(n) = args.get("min_seq_scans").and_then(Value::as_i64) {
+            cfg.min_seq_scans = n;
+        }
+        if let Some(n) = args.get("min_live_rows").and_then(Value::as_i64) {
+            cfg.min_live_rows = n;
+        }
+
+        match backend.as_ref() {
+            GuardedBackend::Postgres(e) => match e.collect_insights(&cfg).await {
+                Ok(report) => McpCallResult::json_ok(&report),
+                Err(err) => guard_err_to_mcp(err),
+            },
+            GuardedBackend::Mysql(_) => McpCallResult::json_err(&json!({
+                "error_code": "INSIGHTS_MYSQL_NOT_YET_SUPPORTED",
+                "message": "diagnose_performance currently targets PostgreSQL (pg_stat_statements / pg_stat_user_tables / pg_stat_user_indexes)."
+            })),
+        }
+    }
+
     async fn handle_dry_run(&self, args: &Value) -> McpCallResult {
         let Some(backend) = &self.backend else {
             return McpCallResult::json_err(&json!({ "error": "no database instance configured" }));
@@ -389,6 +516,28 @@ fn guard_err_to_mcp(err: GuardError) -> McpCallResult {
             "error_code": "GUARD_MULTI_STATEMENT_BLOCKED",
             "statement_count": count,
             "message": "Submit one read-only SQL statement per call.",
+        })),
+        GuardError::PolicyViolation { rule, detail } => McpCallResult::json_err(&json!({
+            "error_code": "GUARD_POLICY_VIOLATION",
+            "rule": rule,
+            "message": detail,
+        })),
+        GuardError::TenantScopeViolation { column, detail } => McpCallResult::json_err(&json!({
+            "error_code": "GUARD_TENANT_SCOPE_VIOLATION",
+            "column": column,
+            "message": detail,
+        })),
+        GuardError::QuotaExceeded {
+            agent,
+            limit_kind,
+            limit,
+            retry_after_secs,
+        } => McpCallResult::json_err(&json!({
+            "error_code": "GUARD_QUOTA_EXCEEDED",
+            "agent": agent,
+            "limit_kind": limit_kind,
+            "limit": limit,
+            "retry_after_secs": retry_after_secs,
         })),
         GuardError::Connector(conn_err) => McpCallResult::json_err(&conn_err.to_structured()),
         GuardError::PgConnect(cloud_sql_tokio_postgres::Error::Connector(conn_err)) => {

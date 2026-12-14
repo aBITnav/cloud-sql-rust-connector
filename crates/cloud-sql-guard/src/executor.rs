@@ -7,6 +7,11 @@
 //! 6. Progressive schema discovery (`list_tables`, `describe_table`), and
 //! 7. Opt-in transactional dry-run validation (`BEGIN ... ROLLBACK`).
 
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use chrono::Utc;
 use cloud_sql_connector::{format_postgres_iam_user, DialOptions, Dialer, ReplicaRouter};
 use cloud_sql_tokio_postgres::connect_with_config;
 use serde::{Deserialize, Serialize};
@@ -18,7 +23,16 @@ use crate::ast::{classify_sql, validate_readonly_sql, SqlClassification};
 use crate::budget::{format_columnar_result, ColumnarResult, PiiRedactor};
 use crate::error::{GuardError, Result};
 use crate::explain::{evaluate_explain_json, ExplainVerdict};
+use crate::firewall::{
+    validate_firewall_sql, AgentQuotaTracker, AuditDecision, AuditEvent, AuditSink,
+};
+use crate::insights::{
+    analyze_insights, ActivitySummary, IndexStatRow, InsightsConfig, InsightsReport,
+    SlowQueryDigest, TableStatRow,
+};
+use crate::migration_lint::{lint_migration_sql, MigrationLintOptions, MigrationLintReport};
 use crate::policy::{GuardConfig, SessionPolicy};
+use crate::schema_diff::SchemaSnapshot;
 use crate::telemetry::append_sqlcommenter;
 
 /// Compact table metadata returned by [`SafePgExecutor::list_tables`] (designed to eliminate
@@ -112,6 +126,8 @@ pub struct SafePgExecutor {
     dial_options: DialOptions,
     config: GuardConfig,
     redactor: PiiRedactor,
+    quota_tracker: AgentQuotaTracker,
+    audit_sink: Option<Arc<dyn AuditSink>>,
 }
 
 impl SafePgExecutor {
@@ -133,6 +149,8 @@ impl SafePgExecutor {
             dial_options: DialOptions::default(),
             config: GuardConfig::default(),
             redactor: PiiRedactor::new(),
+            quota_tracker: AgentQuotaTracker::new(),
+            audit_sink: None,
         }
     }
 
@@ -166,6 +184,55 @@ impl SafePgExecutor {
     pub fn with_redactor(mut self, redactor: PiiRedactor) -> Self {
         self.redactor = redactor;
         self
+    }
+
+    /// Attach a structured [`AuditSink`] (e.g., [`crate::InMemoryAuditSink`] or
+    /// [`crate::JsonlFileAuditSink`]) recording every allowed and blocked query.
+    pub fn with_audit_sink(mut self, sink: Arc<dyn AuditSink>) -> Self {
+        self.audit_sink = Some(sink);
+        self
+    }
+
+    fn agent_id(&self) -> String {
+        self.config
+            .agent_context
+            .as_ref()
+            .map(|c| c.agent.clone())
+            .unwrap_or_else(|| "anonymous".to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_audit(
+        &self,
+        action: &str,
+        decision: AuditDecision,
+        tables: Vec<String>,
+        rows_returned: usize,
+        redacted_columns: Vec<String>,
+        prompt_injection_hits: usize,
+        started: Instant,
+        reason: Option<String>,
+    ) {
+        if let Some(sink) = &self.audit_sink {
+            sink.record(AuditEvent {
+                timestamp: Utc::now(),
+                agent: self.agent_id(),
+                model: self
+                    .config
+                    .agent_context
+                    .as_ref()
+                    .and_then(|c| c.model.clone()),
+                instance: self.instance.clone(),
+                action: action.to_string(),
+                decision,
+                tables,
+                rows_returned,
+                redacted_columns,
+                prompt_injection_hits,
+                duration_ms: started.elapsed().as_millis() as u64,
+                reason,
+            });
+        }
     }
 
     /// Access the active [`GuardConfig`].
@@ -277,7 +344,61 @@ impl SafePgExecutor {
     /// 4. W3C `sqlcommenter` agent attribution
     /// 5. PII redaction + compact token-budgeted columnar output
     pub async fn query_readonly(&self, sql: &str) -> Result<GuardedQueryResult> {
-        let classification = validate_readonly_sql(sql, self.config.dialect)?;
+        let started = Instant::now();
+        let agent = self.agent_id();
+
+        let classification = match validate_readonly_sql(sql, self.config.dialect) {
+            Ok(c) => c,
+            Err(err) => {
+                self.emit_audit(
+                    "query_readonly",
+                    AuditDecision::Deny,
+                    Vec::new(),
+                    0,
+                    Vec::new(),
+                    0,
+                    started,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
+        };
+
+        let referenced_tables =
+            match validate_firewall_sql(sql, self.config.dialect, &self.config.firewall) {
+                Ok(t) => t.into_iter().map(|r| r.display_name()).collect::<Vec<_>>(),
+                Err(err) => {
+                    self.emit_audit(
+                        "query_readonly",
+                        AuditDecision::Deny,
+                        Vec::new(),
+                        0,
+                        Vec::new(),
+                        0,
+                        started,
+                        Some(err.to_string()),
+                    );
+                    return Err(err);
+                }
+            };
+
+        if let Err(err) = self
+            .quota_tracker
+            .check_and_record_query(&agent, self.config.firewall.max_queries_per_minute)
+        {
+            self.emit_audit(
+                "query_readonly",
+                AuditDecision::Deny,
+                referenced_tables,
+                0,
+                Vec::new(),
+                0,
+                started,
+                Some(err.to_string()),
+            );
+            return Err(err);
+        }
+
         let client = self
             .connect_client(&self.config.session_policy, true)
             .await?;
@@ -286,6 +407,17 @@ impl SafePgExecutor {
             if self.config.enable_explain_gate && classification == SqlClassification::ReadOnly {
                 let verdict = self.explain_on_client(&client, sql).await?;
                 if !verdict.allowed {
+                    let reason = verdict.rejection_reason.clone();
+                    self.emit_audit(
+                        "query_readonly",
+                        AuditDecision::Deny,
+                        referenced_tables,
+                        0,
+                        Vec::new(),
+                        0,
+                        started,
+                        reason,
+                    );
                     return Err(GuardError::CostBudgetExceeded {
                         verdict: Box::new(verdict),
                     });
@@ -317,6 +449,35 @@ impl SafePgExecutor {
         }
 
         let data = format_columnar_result(columns, raw_rows, &self.config, &self.redactor);
+        if let Err(err) = self.quota_tracker.check_and_record_rows(
+            &agent,
+            data.rows_returned,
+            self.config.firewall.max_rows_per_minute,
+        ) {
+            self.emit_audit(
+                "query_readonly",
+                AuditDecision::Deny,
+                referenced_tables,
+                data.rows_returned,
+                data.redacted_columns.clone(),
+                data.prompt_injection_findings.len(),
+                started,
+                Some(err.to_string()),
+            );
+            return Err(err);
+        }
+
+        self.emit_audit(
+            "query_readonly",
+            AuditDecision::Allow,
+            referenced_tables,
+            data.rows_returned,
+            data.redacted_columns.clone(),
+            data.prompt_injection_findings.len(),
+            started,
+            None,
+        );
+
         Ok(GuardedQueryResult {
             explain: explain_verdict,
             data,
@@ -354,9 +515,19 @@ impl SafePgExecutor {
         let mut tables = Vec::new();
         for msg in messages {
             if let SimpleQueryMessage::Row(row) = msg {
+                let tbl_schema = row.get(0).unwrap_or_default().to_string();
+                let tbl_name = row.get(1).unwrap_or_default().to_string();
+                if self
+                    .config
+                    .firewall
+                    .check_table(Some(&tbl_schema), &tbl_name)
+                    .is_err()
+                {
+                    continue;
+                }
                 tables.push(TableSummary {
-                    schema: row.get(0).unwrap_or_default().to_string(),
-                    table: row.get(1).unwrap_or_default().to_string(),
+                    schema: tbl_schema,
+                    table: tbl_name,
                     estimated_rows: row.get(2).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0),
                     total_size: row.get(3).unwrap_or("0 bytes").to_string(),
                 });
@@ -368,6 +539,7 @@ impl SafePgExecutor {
 
     /// Progressive schema discovery: return columns and indexes for a single `(schema, table)`.
     pub async fn describe_table(&self, schema: &str, table: &str) -> Result<TableSchema> {
+        self.config.firewall.check_table(Some(schema), table)?;
         let client = self
             .connect_client(&self.config.session_policy, true)
             .await?;
@@ -479,5 +651,185 @@ impl SafePgExecutor {
                 error: Some(err.to_string()),
             }),
         }
+    }
+
+    /// Collect a complete [`SchemaSnapshot`] for `schema` (defaults to `"public"`) over mTLS 1.3,
+    /// ready to pass into [`crate::diff_schemas`].
+    pub async fn snapshot_schema(&self, schema: Option<&str>) -> Result<SchemaSnapshot> {
+        let target_schema = schema.unwrap_or("public");
+        let summaries = self.list_tables(Some(target_schema)).await?;
+        let mut tables = Vec::with_capacity(summaries.len());
+        for summary in summaries {
+            let desc = self.describe_table(&summary.schema, &summary.table).await?;
+            tables.push(desc);
+        }
+        Ok(SchemaSnapshot {
+            instance: self.instance.clone(),
+            schema: target_schema.to_string(),
+            tables,
+        })
+    }
+
+    /// Lint a DDL/DML migration script while automatically enriching findings with live table row
+    /// counts collected from Cloud SQL over mTLS (`list_tables`).
+    pub async fn lint_migration_live(
+        &self,
+        sql: &str,
+        fail_on_warning: bool,
+    ) -> Result<MigrationLintReport> {
+        let mut row_counts = HashMap::new();
+        if let Ok(tables) = self.list_tables(None).await {
+            for t in tables {
+                row_counts.insert(t.table.to_ascii_lowercase(), t.estimated_rows);
+                row_counts.insert(
+                    format!("{}.{}", t.schema, t.table).to_ascii_lowercase(),
+                    t.estimated_rows,
+                );
+            }
+        }
+        let opts = MigrationLintOptions {
+            dialect: self.config.dialect,
+            fail_on_warning,
+            table_row_counts: row_counts,
+            ..Default::default()
+        };
+        lint_migration_sql(sql, &opts)
+    }
+
+    /// Collect live Query Insights, missing/unused index telemetry, dead-tuple bloat, and lock
+    /// contention from Cloud SQL PostgreSQL inside a locked read-only session.
+    pub async fn collect_insights(&self, cfg: &InsightsConfig) -> Result<InsightsReport> {
+        let client = self
+            .connect_client(&self.config.session_policy, true)
+            .await?;
+
+        let mut warnings = Vec::new();
+
+        // 1. Top slow queries from pg_stat_statements (graceful degrade if extension disabled)
+        let slow_sql = self.tag_sql(
+            &format!(
+                "SELECT query, calls, total_exec_time, mean_exec_time, rows \
+                 FROM pg_stat_statements \
+                 ORDER BY total_exec_time DESC \
+                 LIMIT {}",
+                cfg.top_queries.max(1)
+            ),
+            Some("diagnose_performance"),
+        );
+        let mut slow_queries = Vec::new();
+        match client.simple_query(&slow_sql).await {
+            Ok(msgs) => {
+                for msg in msgs {
+                    if let SimpleQueryMessage::Row(row) = msg {
+                        slow_queries.push(SlowQueryDigest {
+                            query: row.get(0).unwrap_or_default().to_string(),
+                            calls: row.get(1).and_then(|s| s.parse().ok()).unwrap_or(0),
+                            total_exec_time_ms: row
+                                .get(2)
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0.0),
+                            mean_exec_time_ms: row
+                                .get(3)
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0.0),
+                            rows: row.get(4).and_then(|s| s.parse().ok()).unwrap_or(0),
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "pg_stat_statements unavailable (enable `cloudsql.enable_pg_stat_statements` flag for slow query digests): {err}"
+                ));
+            }
+        }
+
+        // 2. Table scan & bloat stats from pg_stat_user_tables
+        let tbl_sql = self.tag_sql(
+            "SELECT schemaname, relname, COALESCE(seq_scan, 0), COALESCE(idx_scan, 0), \
+             COALESCE(n_live_tup, 0), COALESCE(n_dead_tup, 0) \
+             FROM pg_stat_user_tables \
+             ORDER BY seq_scan DESC \
+             LIMIT 100",
+            Some("diagnose_performance"),
+        );
+        let mut table_stats = Vec::new();
+        if let Ok(msgs) = client.simple_query(&tbl_sql).await {
+            for msg in msgs {
+                if let SimpleQueryMessage::Row(row) = msg {
+                    table_stats.push(TableStatRow {
+                        schema: row.get(0).unwrap_or("public").to_string(),
+                        table: row.get(1).unwrap_or_default().to_string(),
+                        seq_scan: row.get(2).and_then(|s| s.parse().ok()).unwrap_or(0),
+                        idx_scan: row.get(3).and_then(|s| s.parse().ok()).unwrap_or(0),
+                        n_live_tup: row.get(4).and_then(|s| s.parse().ok()).unwrap_or(0),
+                        n_dead_tup: row.get(5).and_then(|s| s.parse().ok()).unwrap_or(0),
+                    });
+                }
+            }
+        }
+
+        // 3. Unused index stats from pg_stat_user_indexes
+        let idx_sql = self.tag_sql(
+            "SELECT s.schemaname, s.relname, s.indexrelname, COALESCE(s.idx_scan, 0), \
+             pg_size_pretty(pg_relation_size(s.indexrelid)), \
+             (i.indisunique OR i.indisprimary) \
+             FROM pg_stat_user_indexes s \
+             JOIN pg_index i ON i.indexrelid = s.indexrelid \
+             ORDER BY s.idx_scan ASC \
+             LIMIT 100",
+            Some("diagnose_performance"),
+        );
+        let mut index_stats = Vec::new();
+        if let Ok(msgs) = client.simple_query(&idx_sql).await {
+            for msg in msgs {
+                if let SimpleQueryMessage::Row(row) = msg {
+                    index_stats.push(IndexStatRow {
+                        schema: row.get(0).unwrap_or("public").to_string(),
+                        table: row.get(1).unwrap_or_default().to_string(),
+                        index_name: row.get(2).unwrap_or_default().to_string(),
+                        idx_scan: row.get(3).and_then(|s| s.parse().ok()).unwrap_or(0),
+                        index_size: row.get(4).unwrap_or("0 bytes").to_string(),
+                        is_unique_or_pk: row
+                            .get(5)
+                            .map(|v| matches!(v, "t" | "true" | "1"))
+                            .unwrap_or(false),
+                    });
+                }
+            }
+        }
+
+        // 4. Connection & lock contention summary from pg_stat_activity
+        let act_sql = self.tag_sql(
+            "SELECT COUNT(*), \
+             COUNT(*) FILTER (WHERE state = 'active'), \
+             COUNT(*) FILTER (WHERE state = 'idle in transaction'), \
+             COUNT(*) FILTER (WHERE wait_event_type = 'Lock') \
+             FROM pg_stat_activity",
+            Some("diagnose_performance"),
+        );
+        let mut activity = ActivitySummary::default();
+        if let Ok(msgs) = client.simple_query(&act_sql).await {
+            for msg in msgs {
+                if let SimpleQueryMessage::Row(row) = msg {
+                    activity = ActivitySummary {
+                        total_connections: row.get(0).and_then(|s| s.parse().ok()).unwrap_or(0),
+                        active_queries: row.get(1).and_then(|s| s.parse().ok()).unwrap_or(0),
+                        idle_in_transaction: row.get(2).and_then(|s| s.parse().ok()).unwrap_or(0),
+                        waiting_on_locks: row.get(3).and_then(|s| s.parse().ok()).unwrap_or(0),
+                    };
+                }
+            }
+        }
+
+        Ok(analyze_insights(
+            &self.instance,
+            slow_queries,
+            &table_stats,
+            &index_stats,
+            activity,
+            warnings,
+            cfg,
+        ))
     }
 }

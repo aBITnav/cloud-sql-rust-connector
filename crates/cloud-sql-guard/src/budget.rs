@@ -10,6 +10,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::firewall::{InjectionFinding, PromptInjectionScanner};
 use crate::policy::GuardConfig;
 
 const REDACTED_MARKER: &str = "[REDACTED]";
@@ -114,6 +115,9 @@ pub struct ColumnarResult {
     /// Names of columns redacted by [`PiiRedactor`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub redacted_columns: Vec<String>,
+    /// Indirect prompt-injection payloads detected and neutralized in returned cells.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_injection_findings: Vec<InjectionFinding>,
 }
 
 /// Format raw positional rows into a compact, token-budgeted, PII-redacted [`ColumnarResult`].
@@ -181,6 +185,12 @@ pub fn format_columnar_result(
         rows.push(formatted_row);
     }
 
+    let prompt_injection_findings = if config.firewall.detect_prompt_injection {
+        PromptInjectionScanner::new().sanitize_rows(&columns, &mut rows)
+    } else {
+        Vec::new()
+    };
+
     let rows_returned = rows.len();
     ColumnarResult {
         columns,
@@ -190,6 +200,7 @@ pub fn format_columnar_result(
         truncation_reason,
         estimated_tokens: used_chars.div_ceil(4),
         redacted_columns,
+        prompt_injection_findings,
     }
 }
 

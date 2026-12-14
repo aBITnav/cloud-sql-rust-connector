@@ -10,6 +10,10 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::net::TcpListener;
 use tracing::{debug, info, warn};
 
+use crate::data_api::{
+    bind_named_params, bind_positional_params, endpoints_catalog_json, DataApiBatchRequest,
+    DataApiConfig, DataApiQueryRequest, EndpointCache,
+};
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION};
 use crate::tools::CloudSqlToolbox;
 
@@ -20,6 +24,8 @@ pub struct McpServer {
     version: String,
     toolbox: Arc<CloudSqlToolbox>,
     http_auth_token: Option<Arc<String>>,
+    data_api: Arc<DataApiConfig>,
+    endpoint_cache: EndpointCache,
 }
 
 impl McpServer {
@@ -30,7 +36,16 @@ impl McpServer {
             version: env!("CARGO_PKG_VERSION").to_string(),
             toolbox: Arc::new(toolbox),
             http_auth_token: None,
+            data_api: Arc::new(DataApiConfig::default()),
+            endpoint_cache: EndpointCache::new(),
         }
+    }
+
+    /// Enable the Stateless Serverless HTTP Data API (`POST /v1/query`, `POST /v1/batch`,
+    /// `GET /v1/endpoints`, `POST /v1/endpoints/<name>`) alongside `/mcp`.
+    pub fn with_data_api(mut self, config: DataApiConfig) -> Self {
+        self.data_api = Arc::new(config);
+        self
     }
 
     /// Require `Authorization: Bearer <token>` on `POST /mcp` when serving Streamable HTTP
@@ -256,7 +271,31 @@ async fn handle_http_conn(
     body.truncate(content_len);
 
     if method == "GET" && path == "/healthz" {
-        return write_http(stream, 200, br#"{"status":"ok","server":"cloud-sql-mcp"}"#).await;
+        return write_http(
+            stream,
+            200,
+            serde_json::to_vec(&json!({
+                "status": "ok",
+                "server": "cloud-sql-mcp",
+                "data_api_enabled": server.data_api.enabled,
+            }))
+            .unwrap_or_default()
+            .as_slice(),
+        )
+        .await;
+    }
+
+    // Stateless Serverless HTTP Data API routes (same constant-time Bearer auth)
+    if server.data_api.enabled && path.starts_with("/v1/") {
+        if !server.verify_bearer(headers.get("authorization").map(String::as_str)) {
+            return write_http(
+                stream,
+                401,
+                br#"{"error":"unauthorized: invalid or missing Bearer token"}"#,
+            )
+            .await;
+        }
+        return handle_data_api_route(stream, server, method, path, &body).await;
     }
 
     if method == "POST" && (path == "/mcp" || path == "/") {
@@ -301,6 +340,222 @@ async fn handle_http_conn(
     .await
 }
 
+async fn handle_data_api_route(
+    stream: &mut tokio::net::TcpStream,
+    server: &McpServer,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    if method == "GET" && path == "/v1/endpoints" {
+        let payload = endpoints_catalog_json(&server.data_api);
+        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+        return write_http(stream, 200, &bytes).await;
+    }
+
+    if method == "POST" && path == "/v1/query" {
+        let req: DataApiQueryRequest = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(err) => {
+                let bytes = serde_json::to_vec(&json!({
+                    "error": format!("invalid /v1/query JSON payload: {err}")
+                }))
+                .unwrap_or_default();
+                return write_http(stream, 400, &bytes).await;
+            }
+        };
+        let bound_sql = match bind_positional_params(&req.sql, &req.params) {
+            Ok(s) => s,
+            Err(err) => {
+                let bytes = serde_json::to_vec(&json!({ "error": err })).unwrap_or_default();
+                return write_http(stream, 400, &bytes).await;
+            }
+        };
+        return match server.toolbox.execute_readonly_sql(&bound_sql).await {
+            Ok(res) => {
+                let bytes = serde_json::to_vec(&res).unwrap_or_default();
+                write_http(stream, 200, &bytes).await
+            }
+            Err(err) => {
+                let (status, payload) = guard_err_http(err);
+                let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+                write_http(stream, status, &bytes).await
+            }
+        };
+    }
+
+    if method == "POST" && path == "/v1/batch" {
+        let req: DataApiBatchRequest = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(err) => {
+                let bytes = serde_json::to_vec(&json!({
+                    "error": format!("invalid /v1/batch JSON payload: {err}")
+                }))
+                .unwrap_or_default();
+                return write_http(stream, 400, &bytes).await;
+            }
+        };
+
+        let mut results = Vec::with_capacity(req.queries.len());
+        for q in &req.queries {
+            let bound_sql = match bind_positional_params(&q.sql, &q.params) {
+                Ok(s) => s,
+                Err(err) => {
+                    results.push(json!({ "ok": false, "error": err }));
+                    continue;
+                }
+            };
+            match server.toolbox.execute_readonly_sql(&bound_sql).await {
+                Ok(res) => results.push(json!({ "ok": true, "result": res })),
+                Err(err) => {
+                    let (_, payload) = guard_err_http(err);
+                    results.push(json!({ "ok": false, "error": payload }));
+                }
+            }
+        }
+        let bytes = serde_json::to_vec(&json!({ "results": results })).unwrap_or_default();
+        return write_http(stream, 200, &bytes).await;
+    }
+
+    if method == "POST" {
+        if let Some(ep_name) = path.strip_prefix("/v1/endpoints/") {
+            let Some(ep) = server.data_api.endpoints.iter().find(|e| e.name == ep_name) else {
+                let bytes = serde_json::to_vec(&json!({
+                    "error": format!("named endpoint '{ep_name}' not found")
+                }))
+                .unwrap_or_default();
+                return write_http(stream, 404, &bytes).await;
+            };
+
+            let args_val: Value = if body.is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_slice(body) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let bytes = serde_json::to_vec(&json!({
+                            "error": format!("invalid JSON body: {err}")
+                        }))
+                        .unwrap_or_default();
+                        return write_http(stream, 400, &bytes).await;
+                    }
+                }
+            };
+            let args_map = args_val.as_object().cloned().unwrap_or_default();
+            let bound_sql = match bind_named_params(ep, &args_map) {
+                Ok(s) => s,
+                Err(err) => {
+                    let bytes = serde_json::to_vec(&json!({ "error": err })).unwrap_or_default();
+                    return write_http(stream, 400, &bytes).await;
+                }
+            };
+
+            let cache_key = format!("{}::{}", ep.name, bound_sql);
+            if ep.cache_ttl_secs > 0 {
+                if let Some(cached) = server.endpoint_cache.get(&cache_key) {
+                    let bytes = serde_json::to_vec(&json!({
+                        "endpoint": ep.name,
+                        "cached": true,
+                        "result": cached,
+                    }))
+                    .unwrap_or_default();
+                    return write_http(stream, 200, &bytes).await;
+                }
+            }
+
+            return match server.toolbox.execute_readonly_sql(&bound_sql).await {
+                Ok(res) => {
+                    let res_val = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    server
+                        .endpoint_cache
+                        .insert(cache_key, res_val.clone(), ep.cache_ttl_secs);
+                    let bytes = serde_json::to_vec(&json!({
+                        "endpoint": ep.name,
+                        "cached": false,
+                        "result": res_val,
+                    }))
+                    .unwrap_or_default();
+                    write_http(stream, 200, &bytes).await
+                }
+                Err(err) => {
+                    let (status, payload) = guard_err_http(err);
+                    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+                    write_http(stream, status, &bytes).await
+                }
+            };
+        }
+    }
+
+    write_http(
+        stream,
+        404,
+        br#"{"error":"unknown Data API route; use POST /v1/query, POST /v1/batch, GET /v1/endpoints, or POST /v1/endpoints/<name>"}"#,
+    )
+    .await
+}
+
+fn guard_err_http(err: cloud_sql_guard::GuardError) -> (u16, Value) {
+    use cloud_sql_guard::GuardError;
+    match err {
+        GuardError::ReadOnlyViolation {
+            statement_kind,
+            reason,
+        } => (
+            403,
+            json!({
+                "error_code": "GUARD_READ_ONLY_VIOLATION",
+                "statement_kind": statement_kind,
+                "message": reason,
+            }),
+        ),
+        GuardError::PolicyViolation { rule, detail } => (
+            403,
+            json!({
+                "error_code": "GUARD_POLICY_VIOLATION",
+                "rule": rule,
+                "message": detail,
+            }),
+        ),
+        GuardError::TenantScopeViolation { column, detail } => (
+            403,
+            json!({
+                "error_code": "GUARD_TENANT_SCOPE_VIOLATION",
+                "column": column,
+                "message": detail,
+            }),
+        ),
+        GuardError::QuotaExceeded {
+            agent,
+            limit_kind,
+            limit,
+            retry_after_secs,
+        } => (
+            429,
+            json!({
+                "error_code": "GUARD_QUOTA_EXCEEDED",
+                "agent": agent,
+                "limit_kind": limit_kind,
+                "limit": limit,
+                "retry_after_secs": retry_after_secs,
+            }),
+        ),
+        GuardError::CostBudgetExceeded { verdict } => (
+            403,
+            json!({
+                "error_code": "GUARD_COST_BUDGET_EXCEEDED",
+                "verdict": verdict,
+            }),
+        ),
+        other => (
+            400,
+            json!({
+                "error_code": "GUARD_EXECUTION_ERROR",
+                "message": other.to_string(),
+            }),
+        ),
+    }
+}
+
 async fn write_http(
     stream: &mut tokio::net::TcpStream,
     status: u16,
@@ -311,7 +566,9 @@ async fn write_http(
         202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         _ => "Error",
     };

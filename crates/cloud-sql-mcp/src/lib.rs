@@ -5,10 +5,15 @@
 //! (engine-locked `cloudsql_session_read_only=locked`, `sqlparser` AST gate, `EXPLAIN` cost gate,
 //! PII redaction, token-budgeted columnar JSON, and W3C `sqlcommenter` Query Insights tags).
 
+pub mod data_api;
 pub mod protocol;
 pub mod server;
 pub mod tools;
 
+pub use data_api::{
+    bind_named_params, bind_positional_params, DataApiBatchRequest, DataApiConfig,
+    DataApiQueryRequest, EndpointCache, NamedEndpoint,
+};
 pub use protocol::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, McpCallResult, McpContent, McpToolDefinition,
     MCP_PROTOCOL_VERSION,

@@ -18,6 +18,7 @@ use crate::executor::{
     ColumnInfo, DryRunResult, GuardedQueryResult, IndexInfo, TableSchema, TableSummary,
 };
 use crate::explain::{ExplainVerdict, SeqScanFinding};
+use crate::firewall::validate_firewall_sql;
 use crate::policy::{GuardConfig, SqlDialectKind};
 use crate::telemetry::append_sqlcommenter;
 
@@ -282,6 +283,7 @@ impl SafeMySqlExecutor {
     /// Run MySQL `EXPLAIN FORMAT=JSON` on a validated read-only SQL statement.
     pub async fn explain_query(&self, sql: &str) -> Result<ExplainVerdict> {
         validate_readonly_sql(sql, SqlDialectKind::Mysql)?;
+        validate_firewall_sql(sql, SqlDialectKind::Mysql, &self.config.firewall)?;
         let pool = self.open_pool(true).await?;
         let mut conn = pool
             .acquire()
@@ -313,6 +315,7 @@ impl SafeMySqlExecutor {
     /// cost gate, SQLCommenter attribution, PII redaction, and token-budgeted columnar output.
     pub async fn query_readonly(&self, sql: &str) -> Result<GuardedQueryResult> {
         let classification = validate_readonly_sql(sql, SqlDialectKind::Mysql)?;
+        validate_firewall_sql(sql, SqlDialectKind::Mysql, &self.config.firewall)?;
         let pool = self.open_pool(true).await?;
         let mut conn = pool
             .acquire()
