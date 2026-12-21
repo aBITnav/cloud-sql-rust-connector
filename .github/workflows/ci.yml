@@ -27,17 +27,18 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Run unit, doc, and end-to-end mock mTLS tests
-        run: cargo test --workspace
+        run: cargo test --workspace --all-features
 
       - name: Check feature matrix (no-default-features)
         run: |
-          cargo check -p cloud-sql-connector --no-default-features
-          cargo check -p cloud-sql-tokio-postgres --no-default-features
-          cargo check -p cloud-sql-sqlx --no-default-features --features postgres
-          cargo check -p cloud-sql-sqlx --no-default-features --features mysql
+          cargo check -p cloudsql-dialer --no-default-features
+          cargo check -p cloudsql-dialer --no-default-features --features alloydb,replica-router,admin-ops,dns-resolution
+          cargo check -p cloudsql-dialer-tokio-postgres --no-default-features
+          cargo check -p cloudsql-dialer-sqlx --no-default-features --features postgres
+          cargo check -p cloudsql-dialer-sqlx --no-default-features --features mysql
 
       - name: Build documentation
-        run: cargo doc --workspace --no-deps
+        run: cargo doc --workspace --all-features --no-deps

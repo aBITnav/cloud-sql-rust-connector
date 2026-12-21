@@ -2,7 +2,18 @@
 
 All notable changes to `cloud-sql-rust-connector` are documented in this file.
 
-## [Unreleased] — Durable HITL Approvals & Signed Webhooks, OIDC/JWT RBAC Separation of Duties, Embedded HITL Console, Pooled Sessions & AlloyDB Wiring, Python ADK OIDC & Local Mode, and Query Plan Diff
+## [Unreleased] — 0.4.0: slim core
+
+### Breaking
+- **Scope reduced to the connector.** The workspace now contains only `cloudsql-dialer` and its `tokio-postgres`, `sqlx`, and SeaORM adapters.
+- **Crates renamed** (the old `cloud-sql-connector` name is taken on crates.io): `cloud-sql-connector` → `cloudsql-dialer`, `cloud-sql-tokio-postgres` → `cloudsql-dialer-tokio-postgres`, `cloud-sql-sqlx` → `cloudsql-dialer-sqlx`, `cloud-sql-sea-orm` → `cloudsql-dialer-sea-orm`.
+- **Moved to [cloud-sql-agent-toolkit](https://github.com/aBITnav/cloud-sql-agent-toolkit) (experimental):** `cloud-sql-guard`, `cloud-sql-mcp`, `cloud-sql-adk`, `cargo-cloud-sql`, `python/cloud_sql_adk`, Secret Manager client, PITR branching, Dockerfile, MCP docs, and agent skill files. Everything listed in the pre-split history sections below now lives there, except the connector items.
+- **Opt-in features:** `alloydb`, `replica-router`, and `admin-ops` (clone / label / delete instance) are now off by default; `dns-resolution` is no longer a default feature.
+
+### Notes
+- Not yet validated against a live Cloud SQL instance; see the README warning.
+
+## [Pre-split history] — Durable HITL Approvals & Signed Webhooks, OIDC/JWT RBAC Separation of Duties, Embedded HITL Console, Pooled Sessions & AlloyDB Wiring, Python ADK OIDC & Local Mode, and Query Plan Diff
 
 ### Added
 - **Durable HITL Approvals & HMAC-SHA256 Signed Webhooks (`cloud-sql-guard::approval`, `cloud-sql-mcp`)**:
