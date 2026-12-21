@@ -1,54 +1,18 @@
-# cloud-sql-rust-connector — AI Agent & Developer Reference (llms.txt)
+# cloud-sql-rust-connector — reference for coding agents (llms.txt)
 
-> Native async Rust connector, AI Database Firewall, MCP 2025-03-26 server + Stateless Serverless HTTP Data API, and zero-proxy Cargo CLI for Google Cloud SQL (PostgreSQL & MySQL).
+> Async Rust dialer for Google Cloud SQL (ephemeral mTLS certs, automatic IAM DB auth, Public/Private/PSC) plus tokio-postgres, sqlx, and SeaORM adapters. Pre-release; not yet validated against live Cloud SQL.
 
-## Workspace Crates (8 Rust Crates + Python Google ADK Package)
+## Crates
 
-- `cloud-sql-connector`: Core mTLS 1.3 + Automatic IAM async dialer, native AlloyDB provider (`AlloyDbDialer`, ports 5433/6432), Google Secret Manager `sm://` URI resolver (`SecretManagerClient`), ADC & Service Account Impersonation (`ImpersonatedTokenProvider`), DNS TXT Advanced DR failover (`DnsTxtResolver`), `ReplicaRouter` (fail-closed `--require-replica`), Ephemeral PITR Branching (`create_branch` / `prune_expired_branches`), Full-Jitter reconnect backoff, structured `CSQL_*` diagnostics (`dialer.diagnose()`), and pre-migration backup/PITR verification (`dialer.verify_backup_safety()`).
-- `cloud-sql-tokio-postgres`: Zero-copy `tokio-postgres` (`connect_raw`) + `connect_readonly_locked` + `deadpool` (`CloudSqlDeadpoolManager`) + `bb8` (`CloudSqlBb8Manager`) managed pools.
-- `cloud-sql-sqlx`: `CloudSqlPgPool` & `CloudSqlMySqlPool` (`Deref<Target = sqlx::Pool<_>>`) with `.cloud_run_defaults()`, `.managed_pool_defaults()`, `.readonly_locked()`, and `.close_on_sigterm()`.
-- `cloud-sql-sea-orm`: `CloudSqlSeaOrmConnection` (`Deref<Target = sea_orm::DatabaseConnection>`) for PostgreSQL & MySQL.
-- `cloud-sql-guard`: AI Database Firewall, HITL Approval Queue (`ApprovalQueue`), Business Semantic Layer (`SemanticLayer` + `compile_metric_query`), Persistent Agent Memory & Checkpointer (`SqliteAgentMemoryStore` + `postgres_agent_memory_ddl`), GCP Cloud Logging structured JSON sink (`GcpCloudLoggingAuditSink`), Read/Write Splitter (`ReadWriteRouter`), and Safety Engine (`SafePgExecutor` & `SafeMySqlExecutor`) enforcing `-c cloudsql_session_read_only=locked` (`SQLSTATE 25006`), `sqlparser` AST read-only validation, declarative `FirewallPolicy`, mandatory AST tenant scoping, indirect prompt-injection defense, per-agent QPM & row quotas, `EXPLAIN` cost gates, PII redaction, `pgvector` `<vector(N)>` compaction, W3C `sqlcommenter`, migration lock linter (`MIG001`–`MIG008`), schema diff, Query Insights, and `BEGIN…ROLLBACK` dry-runs.
-- `cloud-sql-mcp`: Zero-sidecar Rust MCP 2025-03-26 server (up to 15 tools including `propose_write`, `list_proposals`, `query_metric`, `remember_fact`, `recall_memories`, `vector_search`, `lint_migration`, `diagnose_performance`; MCP Resources including `cloudsql://semantic/catalog`; MCP Prompts; OAuth 2.1 metadata; Prometheus `/metrics`; Secret Manager `sm://` resolution; `--log-format gcp-json`) + HITL HTTP `/v1/approvals/*` + Stateless Serverless HTTP Data API (`POST /v1/query`, `POST /v1/batch`, TTL-cached `POST /v1/endpoints/<name>`).
-- `cloud-sql-adk`: Native in-process Rust Google ADK Toolset (`CloudSqlAdkToolset`, `AdkTool`, `AdkToolset`, `ReadonlyContext`, `ToolContext`, `CloudSqlAdkMemoryService`) — import directly in Rust agents with zero CLI commands or sidecars; includes dynamic per-session tool filtering, context-enforced tenant memory isolation, in-process HITL approvals, and Gemini/OpenAI schema exporters.
-- `python/cloud_sql_adk`: Importable Python Google ADK package (`from cloud_sql_adk import CloudSqlToolset, CloudSqlApprovalClient, CloudSqlMemoryService`) implementing `BaseToolset.get_tools(readonly_context)` with zero CLI commands.
-- `cargo-cloud-sql`: Zero-proxy Cargo CLI (`prepare`, `run --lint --verify-backup`, `lint`, `diff`, `insights`, `pull-sample`, `emulator`, `branch`, `wif-init`, `iam-audit`, `tf-drift`, `bq-query`, `sandbox`, `doctor --json`, `ls --json`, `proxy`).
+- `cloudsql-dialer`: `Dialer` / `DialerBuilder`, `CloudSqlStream`, `LocalProxy`, `diagnose()`, `verify_backup_safety()`, `ImpersonatedTokenProvider`. Features: `gcp-adc` (default), `dns-resolution`, `replica-router`, `alloydb`, `admin-ops`.
+- `cloudsql-dialer-tokio-postgres`: `connect`, `connect_readonly_locked`, `connect_with_config`, `deadpool` / `bb8` managers.
+- `cloudsql-dialer-sqlx`: `CloudSqlPgPool`, `CloudSqlMySqlPool` with `.cloud_run_defaults()`, `.managed_pool_defaults()`, `.close_on_sigterm()`.
+- `cloudsql-dialer-sea-orm`: `CloudSqlSeaOrmConnection`.
 
-## Recommended Commands for Coding Agents
+## Rules
 
-```bash
-# 1. Diagnose connectivity / IAM flags / PITR before debugging blindly:
-cargo cloud-sql doctor -i PROJECT:REGION:INSTANCE --iam --json
+- Inner drivers use `sslmode=disable` over the loopback bridge; the outer mTLS tunnel (port 3307) encrypts and authenticates.
+- PostgreSQL IAM service account usernames drop `.gserviceaccount.com`; MySQL IAM usernames drop `@domain`.
+- On Cloud Run use `Dialer::cloud_run_builder()` (lazy refresh) and `.cloud_run_defaults()` (`min_connections(0)`, `max_lifetime` < 60 min).
 
-# 2. Refresh sqlx offline query metadata (.sqlx/) without cloud-sql-proxy:
-cargo cloud-sql prepare -i PROJECT:REGION:INSTANCE --iam --user SA@PROJECT.iam --db DBNAME
-
-# 3. Lint migrations for zero-downtime lock hazards (enriched with live table row counts):
-cargo cloud-sql lint migrations/ -i PROJECT:REGION:INSTANCE --iam --json
-
-# 4. Run migrations with mandatory pre-flight Lock Lint + Backup/PITR guard (exits 2 on backup, 3 on lint):
-cargo cloud-sql run -i PROJECT:REGION:INSTANCE --iam --user SA@PROJECT.iam --db DBNAME \
-  --lint migrations/ --verify-backup --max-backup-age 24h -- sqlx migrate run
-
-# 5. Diff staging vs. production schema directly over mTLS (zero pg_dump/proxy):
-cargo cloud-sql diff --source PROJECT:REGION:STAGING --target PROJECT:REGION:PROD --iam --json
-
-# 6. PlanetScale-style Query Insights & Index Advisor (locked read-only):
-cargo cloud-sql insights -i PROJECT:REGION:INSTANCE --iam --json
-
-# 7. Pull a PII-scrubbed local SQLite dev database for offline development & agent testing:
-cargo cloud-sql pull-sample -i PROJECT:REGION:INSTANCE --iam --rows 200 --out ./dev_sample.sqlite
-
-# 8. Start MCP server + Stateless HTTP Data API pinned to read replicas with AI Firewall:
-cloud-sql-mcp -i PROJECT:REGION:INSTANCE --discover-replicas --require-replica \
-  --user agent-ro@PROJECT.iam --db DBNAME --iam --policy-file ./firewall-policy.json \
-  --audit-log /var/log/cloud-sql-mcp.jsonl --transport http --enable-data-api \
-  --endpoints-file ./endpoints.json --http-auth-token "$MCP_AUTH_TOKEN"
-```
-
-## Critical Cloud SQL Rules
-
-- Always set `sslmode=disable` on the inner database driver when tunneling over `LocalProxy` / `cloud-sql-sqlx` / `cloud-sql-sea-orm` (the outer mTLS 1.3 tunnel on port 3307 already encrypts and authenticates the stream).
-- PostgreSQL IAM service account usernames strip `.gserviceaccount.com` (`sa@proj.iam.gserviceaccount.com` -> `sa@proj.iam`).
-- MySQL IAM usernames strip `@domain` (`sa@proj.iam.gserviceaccount.com` -> `sa`).
-- On Cloud Run, always use `RefreshStrategy::Lazy` + `min_connections(0)` + `max_lifetime(50m)` (via `Dialer::cloud_run_builder()` and `.cloud_run_defaults()`).
+AI-agent tooling (guard, MCP server, ADK, CLI) lives in https://github.com/aBITnav/cloud-sql-agent-toolkit.

@@ -1,23 +1,19 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/cloud-sql-connector",
-    "crates/cloud-sql-tokio-postgres",
-    "crates/cloud-sql-sqlx",
-    "crates/cloud-sql-sea-orm",
-    "crates/cloud-sql-guard",
-    "crates/cloud-sql-mcp",
-    "crates/cloud-sql-adk",
-    "crates/cargo-cloud-sql",
+    "crates/cloudsql-dialer",
+    "crates/cloudsql-dialer-tokio-postgres",
+    "crates/cloudsql-dialer-sqlx",
+    "crates/cloudsql-dialer-sea-orm",
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.80"
 license = "MIT"
 repository = "https://github.com/aBITnav/cloud-sql-rust-connector"
-keywords = ["google-cloud", "cloud-sql", "postgres", "mcp", "mtls"]
+keywords = ["google-cloud", "cloud-sql", "postgres", "mysql", "mtls"]
 categories = ["database", "network-programming", "asynchronous"]
 
 [workspace.dependencies]
@@ -25,19 +21,13 @@ async-trait = "0.1"
 base64 = "0.22"
 bb8 = "0.9"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
-clap = { version = "4", features = ["derive", "env"] }
-cloud-sql-connector = { version = "0.3.0", path = "crates/cloud-sql-connector" }
-cloud-sql-guard = { version = "0.3.0", path = "crates/cloud-sql-guard" }
-cloud-sql-mcp = { version = "0.3.0", path = "crates/cloud-sql-mcp" }
-cloud-sql-sqlx = { version = "0.3.0", path = "crates/cloud-sql-sqlx", default-features = false }
-cloud-sql-tokio-postgres = { version = "0.3.0", path = "crates/cloud-sql-tokio-postgres" }
+cloudsql-dialer = { version = "0.4.0", path = "crates/cloudsql-dialer", default-features = false }
+cloudsql-dialer-sqlx = { version = "0.4.0", path = "crates/cloudsql-dialer-sqlx", default-features = false }
 deadpool = "0.12"
 gcp_auth = "0.12"
 hickory-resolver = "0.25"
-hmac = "0.12"
 rand = "0.8"
 rcgen = { version = "0.13", features = ["x509-parser"] }
-regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rsa = { version = "0.9", features = ["pem"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -47,14 +37,11 @@ rustls-webpki = { version = "0.102", default-features = false, features = ["ring
 sea-orm = { version = "1.1", default-features = false, features = ["runtime-tokio-rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = { version = "0.10", features = ["oid"] }
 socket2 = "0.5"
-sqlparser = "0.55"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio"] }
 thiserror = "2"
-tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-postgres = "0.7"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 x509-parser = "0.16"

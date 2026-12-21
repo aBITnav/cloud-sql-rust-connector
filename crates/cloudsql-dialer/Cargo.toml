@@ -1,0 +1,61 @@
+[package]
+name = "cloudsql-dialer"
+description = "Async Rust dialer for Google Cloud SQL: ephemeral mTLS client certificates, automatic IAM database authentication, Public/Private/PSC IP selection, and server identity verification"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["gcp-adc"]
+# Resolve Application Default Credentials (metadata server, gcloud, workload identity).
+gcp-adc = ["dep:gcp_auth"]
+# Resolve custom domain names via Cloud SQL DNS TXT records using the system resolver.
+dns-resolution = ["dep:hickory-resolver"]
+# Experimental Google Cloud AlloyDB dialer (ports 5433 / 6432).
+alloydb = []
+# Read-replica selection helper (`ReplicaRouter`).
+replica-router = []
+# Mutating Admin API helpers (clone / patch labels / delete instance).
+admin-ops = []
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+gcp_auth = { workspace = true, optional = true }
+hickory-resolver = { workspace = true, optional = true }
+rand.workspace = true
+reqwest.workspace = true
+rsa.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+rustls-pki-types.workspace = true
+rustls-webpki.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+
+[[test]]
+name = "alloydb_mtls"
+required-features = ["alloydb"]
+
+[[test]]
+name = "enterprise_features"
+required-features = ["replica-router"]
+
+[[test]]
+name = "phase4_dr_and_replicas"
+required-features = ["replica-router"]
